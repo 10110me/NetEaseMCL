@@ -2,7 +2,6 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
-#include <commdlg.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <windowsx.h>
@@ -44,14 +43,6 @@ std::wstring wide(const std::string& s) {
     if(!n) return L"文本编码错误";
     std::wstring out(static_cast<size_t>(n),L'\0');
     MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),out.data(),n);
-    return out;
-}
-std::string utf8(const std::wstring& s) {
-    if(s.empty()) return {};
-    const int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
-    if(!n) throw std::runtime_error("无法转换输入文字");
-    std::string out(static_cast<size_t>(n),'\0');
-    WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),out.data(),n,nullptr,nullptr);
     return out;
 }
 std::wstring control_text(HWND h) {
@@ -140,7 +131,6 @@ public:
     }
     void commit(nova::AccountData next) {
         if(!storageHealthy) throw std::runtime_error("账号文件读取失败，已禁止覆盖；请先备份并修复 data/accounts.dat 后重启");
-        next.launcher_path=utf8(control_text(control(Path)));
         store.save(next);data=std::move(next);
     }
     void refresh_list(const std::string& id={}) {
@@ -168,13 +158,13 @@ public:
     }
     void update_controls() {
         const auto* a=selected();
-        for(int id:{Add,Browse,Launch,Recover,Path}) EnableWindow(control(id),!busy&&!closing);
+        for(int id:{Add,Recover}) EnableWindow(control(id),!busy&&!closing);
         for(int id:{Edit,View,Use,Remove}) EnableWindow(control(id),a&&!busy&&!closing);
         EnableWindow(control(Refresh),a&&a->kind==nova::AccountKind::Password4399&&!busy&&!closing);
         EnableWindow(control(Verify),a&&!a->sauth.empty()&&!busy&&!closing);
         EnableWindow(control(Toggle),!busy&&!closing&&(proxy.running()||active.has_value()||a));
         EnableWindow(control(Accounts),!busy&&!closing);
-        set(Toggle,proxy.running()?L"●  已开启  /  点击关闭":L"○  已关闭  /  点击开启");
+        set(Toggle,proxy.running()?L"停止上号服务":L"启动上号服务");
         set(ServiceState,busy?L"正在处理…":proxy.running()?L"上号服务运行中":L"上号服务已关闭");
         set(ActiveName,active?L"当前使用："+wide(active->name):L"当前未选择使用账号");
         SetWindowTextW(window,proxy.running()?L"nova 上号器 · 服务运行中":L"nova 上号器 · 账号管理");
@@ -335,21 +325,24 @@ public:
         HDC dc=GetDC(window);dpi=GetDeviceCaps(dc,LOGPIXELSX);ReleaseDC(window,dc);
         auto makefont=[this](int size,int weight){return CreateFontW(-px(size),0,0,0,weight,FALSE,FALSE,FALSE,
             DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");};
-        font=makefont(15,FW_NORMAL);smallFont=makefont(13,FW_NORMAL);titleFont=makefont(24,FW_BOLD);nameFont=makefont(27,FW_BOLD);
+        font=makefont(14,FW_NORMAL);smallFont=makefont(12,FW_NORMAL);titleFont=makefont(22,FW_BOLD);nameFont=makefont(22,FW_BOLD);
         create(L"STATIC",L"账号列表",0,Count);
         create(L"LISTBOX",L"",WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_NOINTEGRALHEIGHT,Accounts);
-        SendMessageW(control(Accounts),LB_SETITEMHEIGHT,0,px(72));
-        create(L"STATIC",L"",0,DetailName,nameFont);create(L"STATIC",L"",0,DetailType);
-        create(L"STATIC",L"",0,DetailUser);create(L"STATIC",L"",0,DetailCache);create(L"STATIC",L"",0,DetailTime,smallFont);
-        create(L"STATIC",L"",0,ServiceState);create(L"STATIC",L"",0,ActiveName,smallFont);create(L"STATIC",L"",0,OcrState,smallFont);
+        SendMessageW(control(Accounts),LB_SETITEMHEIGHT,0,px(64));
+        constexpr DWORD singleLine=SS_ENDELLIPSIS|SS_LEFTNOWORDWRAP;
+        create(L"STATIC",L"",singleLine,DetailName,nameFont);create(L"STATIC",L"",singleLine,DetailType);
+        create(L"STATIC",L"",singleLine,DetailUser);create(L"STATIC",L"",singleLine,DetailCache);create(L"STATIC",L"",singleLine,DetailTime,smallFont);
+        create(L"STATIC",L"",singleLine,ServiceState);create(L"STATIC",L"",singleLine,ActiveName,smallFont);create(L"STATIC",L"",singleLine,OcrState,smallFont);
         for(auto pair:std::vector<std::pair<int,const wchar_t*>>{{Add,L"添加账号"},{Edit,L"更改"},{View,L"查看"},{Use,L"使用账号"},
-            {Remove,L"删除"},{Refresh,L"刷新 Sauth"},{Verify,L"安全验证"},{Toggle,L"开启"},{Launch,L"启动网易启动器"},{Browse,L"浏览…"},{Recover,L"恢复上次残留"}})
+            {Remove,L"删除"},{Refresh,L"刷新 Sauth"},{Verify,L"安全验证"},{Toggle,L"启动上号服务"},{Recover,L"恢复上次残留"}})
             create(L"BUTTON",pair.second,WS_TABSTOP|BS_OWNERDRAW,pair.first);
-        create(L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,Path);
         create(L"EDIT",L"",WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,LogBox,smallFont);
-        SendMessageW(control(Path),EM_SETLIMITTEXT,32760,0);
+        HWND previous=HWND_TOP;
+        for(int id:{Accounts,Add,Edit,View,Remove,Use,Refresh,Verify,Recover,Toggle}) {
+            SetWindowPos(control(id),previous,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+            previous=control(id);
+        }
         try {data=store.load();} catch(const std::exception& e){storageHealthy=false;append_log(L"账号读取失败："+wide(e.what()));}
-        set(Path,data.launcher_path.empty()?nova::discover_launcher():wide(data.launcher_path));
         set(OcrState,ocr.available()?L"验证码：本地 OCR · 自动三次后人工输入":L"验证码：OCR 不可用 · 将使用人工输入");
         if(!ocr.available()) append_log(L"OCR："+wide(ocr.status()));
         refresh_list();layout();
@@ -360,26 +353,29 @@ public:
     void layout() {
         if(!font) return;
         RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,dpi),h=MulDiv(r.bottom,96,dpi);
-        const int x=348,right=w-x-28;
-        move(Count,24,103,270,26);move(Accounts,16,144,288,h-168);
-        move(ServiceState,x,32,right-260,24);move(ActiveName,x,64,right-260,24);move(Toggle,w-270,34,242,43);
-        move(Add,x,116,124,37);move(Edit,x+138,116,82,37);move(View,x+234,116,82,37);move(Remove,w-110,116,82,37);
-        move(DetailName,x+24,191,right-48,40);move(DetailType,x+24,238,right-48,25);
-        move(DetailUser,x+24,279,right-48,25);move(DetailCache,x+24,313,right-48,26);move(DetailTime,x+24,347,right-48,23);
-        move(Use,x+24,389,148,41);move(Refresh,x+186,389,148,41);move(OcrState,x+24,449,right-48,23);
-        move(Verify,x+348,389,136,41);
-        move(Path,x,h-194,right-104,28);move(Browse,w-118,h-195,90,30);
-        move(Launch,x,h-152,174,36);move(Recover,x+188,h-152,160,36);move(LogBox,x,h-103,right,79);
+        if(w<=0||h<=0) return;
+        const int x=244,right=w-x-20;
+        move(Count,20,83,184,22);move(Accounts,12,116,200,std::max(0,h-186));
+        move(Add,12,h-54,200,36);
+        move(ServiceState,x,20,right,23);move(ActiveName,x,47,right,20);
+        move(DetailName,x+18,97,right-36,31);move(DetailType,x+18,138,right-252,22);
+        move(Edit,w-236,133,64,29);move(View,w-162,133,64,29);move(Remove,w-88,133,50,29);
+        move(DetailUser,x+18,176,right-36,22);move(DetailCache,x+18,204,right-36,22);
+        move(DetailTime,x+18,232,right-36,19);
+        move(Use,x+18,266,132,32);move(Refresh,x+162,266,128,32);move(Verify,x+302,266,110,32);
+        move(OcrState,x,323,right,21);
+        move(LogBox,x,354,right,std::max(0,h-416));
+        move(Recover,x,h-52,136,34);move(Toggle,w-194,h-52,174,34);
         InvalidateRect(window,nullptr,TRUE);
     }
     void paint() {
         PAINTSTRUCT ps{};HDC dc=BeginPaint(window,&ps);RECT r{};GetClientRect(window,&r);fill(dc,r,canvas);
-        fill(dc,RECT{0,0,px(320),r.bottom},RGB(255,255,255));fill(dc,RECT{px(319),0,px(320),r.bottom},line);
+        fill(dc,RECT{0,0,px(224),r.bottom},RGB(255,255,255));fill(dc,RECT{px(223),0,px(224),r.bottom},line);
         SetBkMode(dc,TRANSPARENT);SetTextColor(dc,ink);SelectObject(dc,titleFont);
-        RECT brand{px(24),px(25),px(298),px(63)};DrawTextW(dc,L"nova  上号器",-1,&brand,DT_LEFT|DT_SINGLELINE);
-        SelectObject(dc,smallFont);SetTextColor(dc,muted);RECT sub{px(25),px(65),px(298),px(89)};
-        DrawTextW(dc,L"SAUTH  /  4399 ACCOUNT",-1,&sub,DT_LEFT|DT_SINGLELINE);
-        fill(dc,RECT{px(348),px(174),r.right-px(28),r.bottom-px(222)},RGB(255,255,255));EndPaint(window,&ps);
+        RECT brand{px(20),px(18),px(208),px(49)};DrawTextW(dc,L"nova  上号器",-1,&brand,DT_LEFT|DT_SINGLELINE);
+        SelectObject(dc,smallFont);SetTextColor(dc,muted);RECT sub{px(21),px(51),px(208),px(69)};
+        DrawTextW(dc,L"Sauth / 4399",-1,&sub,DT_LEFT|DT_SINGLELINE);
+        fill(dc,RECT{px(244),px(82),r.right-px(20),px(310)},RGB(255,255,255));EndPaint(window,&ps);
     }
     void draw(DRAWITEMSTRUCT& item) {
         HDC dc=item.hDC;SetBkMode(dc,TRANSPARENT);
@@ -388,16 +384,16 @@ public:
             const auto& a=data.accounts[item.itemID];const bool selectedRow=(item.itemState&ODS_SELECTED)!=0;
             fill(dc,item.rcItem,selectedRow?RGB(235,239,255):RGB(255,255,255));
             if(selectedRow) fill(dc,RECT{item.rcItem.left,item.rcItem.top+px(10),item.rcItem.left+px(3),item.rcItem.bottom-px(10)},accent);
-            RECT title=item.rcItem;title.left+=px(15);title.right-=px(10);title.top+=px(12);title.bottom=title.top+px(24);
+            RECT title=item.rcItem;title.left+=px(12);title.right-=px(24);title.top+=px(9);title.bottom=title.top+px(22);
             SelectObject(dc,font);SetTextColor(dc,ink);auto name=wide(a.name);DrawTextW(dc,name.c_str(),-1,&title,DT_SINGLELINE|DT_END_ELLIPSIS);
-            RECT meta=title;meta.top+=px(28);meta.bottom+=px(28);SelectObject(dc,smallFont);SetTextColor(dc,muted);
+            RECT meta=title;meta.top+=px(26);meta.bottom+=px(26);SelectObject(dc,smallFont);SetTextColor(dc,muted);
             auto description=a.kind==nova::AccountKind::Sauth?L"Sauth  ·  已保存":a.sauth.empty()?L"4399  ·  等待获取 Sauth":L"4399  ·  Sauth 已缓存";
             DrawTextW(dc,description,-1,&meta,DT_SINGLELINE|DT_END_ELLIPSIS);
             if(active&&active->id==a.id) {RECT dot{item.rcItem.right-px(20),item.rcItem.top+px(18),item.rcItem.right-px(12),item.rcItem.top+px(26)};fill(dc,dot,RGB(38,166,116));}
             if(item.itemState&ODS_FOCUS) DrawFocusRect(dc,&item.rcItem);
             return;
         }
-        const bool primary=item.CtlID==Use||item.CtlID==Add;
+        const bool primary=item.CtlID==Use||item.CtlID==Add||item.CtlID==Toggle;
         const bool on=item.CtlID==Toggle&&proxy.running();const bool disabled=(item.itemState&ODS_DISABLED)!=0;
         COLORREF bg=on?RGB(33,151,112):primary?accent:RGB(232,236,245);
         if(disabled) bg=RGB(230,232,237);else if(item.itemState&ODS_SELECTED) bg=on?RGB(22,128,92):RGB(198,208,243);
@@ -445,13 +441,7 @@ public:
             else if(id==Toggle) {
                 if(proxy.running()) run([this](Result&){redirect.deactivate();proxy.stop();log("服务已停止，网络配置已恢复");});
                 else if(active) start_service();else if(selected()) choose_account(*selected(),true);
-            } else if(id==Browse) {
-                wchar_t path[32768]{};const auto old=control_text(control(Path));wcsncpy(path,old.c_str(),32767);
-                OPENFILENAMEW o{};o.lStructSize=sizeof(o);o.hwndOwner=window;o.lpstrFile=path;o.nMaxFile=32768;
-                o.lpstrFilter=L"网易启动器\0WPFLauncher*.exe\0可执行文件\0*.exe\0\0";o.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-                if(GetOpenFileNameW(&o)){set(Path,path);commit(data);}
-            } else if(id==Launch) {commit(data);nova::launch_launcher(control_text(control(Path)));append_log(L"已启动所选启动器。");}
-            else if(id==Recover) {
+            } else if(id==Recover) {
 #ifdef NOVA_UI_SMOKE
                 throw std::runtime_error("界面测试版本不修改网络配置");
 #endif
@@ -477,11 +467,17 @@ LRESULT CALLBACK window_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         if(m==WM_PAINT){app->paint();return 0;}
         if(m==WM_ERASEBKGND) return 1;
         if(m==WM_SIZE){app->layout();return 0;}
-        if(m==WM_GETMINMAXINFO){auto* info=reinterpret_cast<MINMAXINFO*>(l);info->ptMinTrackSize={app->px(1040),app->px(760)};return 0;}
+        if(m==WM_GETMINMAXINFO){
+            auto* info=reinterpret_cast<MINMAXINFO*>(l);
+            RECT minimum{0,0,app->px(800),app->px(480)};
+            AdjustWindowRectEx(&minimum,static_cast<DWORD>(GetWindowLongPtrW(h,GWL_STYLE)),FALSE,
+                static_cast<DWORD>(GetWindowLongPtrW(h,GWL_EXSTYLE)));
+            info->ptMinTrackSize={minimum.right-minimum.left,minimum.bottom-minimum.top};return 0;
+        }
         if(m==WM_CTLCOLORSTATIC||m==WM_CTLCOLOREDIT||m==WM_CTLCOLORLISTBOX){HDC dc=reinterpret_cast<HDC>(w);SetTextColor(dc,ink);SetBkMode(dc,TRANSPARENT);
-            const int id=GetDlgCtrlID(reinterpret_cast<HWND>(l));return reinterpret_cast<LRESULT>((id==ServiceState||id==ActiveName)?app->background:app->white);}
+            const int id=GetDlgCtrlID(reinterpret_cast<HWND>(l));return reinterpret_cast<LRESULT>((id==ServiceState||id==ActiveName||id==OcrState)?app->background:app->white);}
         if(m==WM_DRAWITEM){app->draw(*reinterpret_cast<DRAWITEMSTRUCT*>(l));return TRUE;}
-        if(m==WM_MEASUREITEM){reinterpret_cast<MEASUREITEMSTRUCT*>(l)->itemHeight=static_cast<UINT>(app->px(72));return TRUE;}
+        if(m==WM_MEASUREITEM){reinterpret_cast<MEASUREITEMSTRUCT*>(l)->itemHeight=static_cast<UINT>(app->px(64));return TRUE;}
         if(m==WM_CONTEXTMENU&&reinterpret_cast<HWND>(w)==app->control(Accounts)){app->context_menu(POINT{GET_X_LPARAM(l),GET_Y_LPARAM(l)});return 0;}
         if(m==kLog){std::unique_ptr<std::wstring> s(reinterpret_cast<std::wstring*>(l));app->append_log(*s);return 0;}
         if(m==kResult){app->result(std::unique_ptr<Result>(reinterpret_cast<Result*>(l)));return 0;}
@@ -515,7 +511,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         if(!RegisterClassExW(&cls)) throw std::runtime_error("注册窗口失败");
         HDC dc=GetDC(nullptr);app.dpi=GetDeviceCaps(dc,LOGPIXELSX);ReleaseDC(nullptr,dc);
         const DWORD style=WS_OVERLAPPEDWINDOW;
-        RECT rect{0,0,app.px(1120),app.px(730)};AdjustWindowRectEx(&rect,style,FALSE,0);
+        RECT rect{0,0,app.px(860),app.px(520)};AdjustWindowRectEx(&rect,style,FALSE,0);
         HWND h=CreateWindowExW(0,cls.lpszClassName,L"nova 上号器 · 账号管理",style,CW_USEDEFAULT,CW_USEDEFAULT,
             rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,instance,&app);
         if(!h) throw std::runtime_error("创建主窗口失败");
