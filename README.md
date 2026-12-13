@@ -33,28 +33,26 @@
 
 data/hosts.before、redirect-state.json 以及失败恢复时可能保留的 hosts.cleanup-before/after 用于网络恢复，不包含账号凭据。恢复完成前请保留这些文件。
 
-## 构建
+## 从源码构建
 
-既有工具链：MSYS2 mingw64 GCC15.2.0、C++17、Windows x64、OpenSSL3.5.2。
+源码仓库只包含 C++ 源码、测试及图片样本、构建脚本、文档和许可。EXE、DLL、OCR 模型、生成的资源包以及账号配置和运行缓存均不提交。完整单 EXE 构建需要另外提供匹配脚本 SHA256 的模型、字符表、ONNX Runtime 和 VC++ 运行库；模型未附许可证，不能由本项目的许可证推定其再分发权限。输入清单及版本见 SOURCE_ONLY.md。
 
-    ./prepare_ocr.ps1
-    ./prepare_bundle.ps1
-    ./build.ps1 -IntegrationTests
+已验证工具链：MSYS2 mingw64 GCC15.2.0、C++17、Windows x64、OpenSSL3.5.2。以下示例目录应替换为实际构建资源位置；不需要 Python 来运行成品，代理集成测试使用 Python。
 
-prepare_ocr.ps1 校验并准备锁定的模型、字符表及 ONNX Runtime1.32.0。prepare_bundle.ps1 从真正的 Visual Studio x64 Redist 目录获取四个已校验 VC DLL，生成14项资源清单。两个脚本的资源目录均可通过参数指定；默认路径是本机构建环境，不是成品运行依赖。模型未随源码提交时需单独提供匹配的构建输入。
+    ./prepare_ocr.ps1 -ModelDirectory 'E:/nova-assets/4399ocr' -RuntimeDirectory 'E:/nova-assets/onnxruntime'
+    $bundle = @{ CrtDirectory='E:/nova-assets/VC/CRT'; RedistNotice='E:/nova-assets/VC/Redist.txt'; StagingDirectory='E:/nova-tmp/payload' }
+    ./build.ps1 -Toolchain 'E:/MSYS2/mingw64' -BundleOptions $bundle -TemporaryDirectory 'E:/nova-tmp' -IntegrationPython 'E:/Python/python.exe' -IntegrationTests
 
-更换构建环境时，可通过build.ps1的BundleOptions传入OcrDirectory、CrtDirectory、RedistNotice和StagingDirectory；TemporaryDirectory指定ASCII临时路径，IntegrationPython指定代理测试使用的Python。示例：
+prepare_ocr.ps1 也可读取 NOVA_OCR_MODEL_DIRECTORY 和 NOVA_ONNXRUNTIME_DIRECTORY 环境变量，未指定输入时会直接说明缺少的参数。它会先检查目录、全部锁定文件的 SHA256 和许可文件，再准备 dist/ocr。build.ps1 每次都会调用 prepare_bundle.ps1；BundleOptions 用来转发 OcrDirectory、CrtDirectory、RedistNotice、StagingDirectory，资源输出目录由构建脚本管理，无需另行运行打包脚本。
 
-    ./build.ps1 -BundleOptions @{ CrtDirectory='E:/VC/CRT'; RedistNotice='E:/VC/Redist.txt'; StagingDirectory='E:/tmp/payload' } -TemporaryDirectory 'E:/tmp' -IntegrationPython 'E:/Python/python.exe'
+build.ps1 输出 dist/nova_login_single.exe，静态链接 C++/OpenSSL。TemporaryDirectory 与 StagingDirectory 使用可写 ASCII 路径，因为本工具链 GNU windres 无法可靠读取中文绝对路径。生成的清单、资源对象、资源暂存和运行缓存均不属于源码。模型格式、依赖及许可见 OCR_README.md、THIRD_PARTY.md。
 
-build.ps1 会重新执行资源打包，输出 dist/nova_login_single.exe，静态链接 C++/OpenSSL。GNU windres 在本工具链无法可靠读取中文绝对路径，因此仅将已校验公开资源暂存到可配置 ASCII 目录；生成的清单、资源对象和运行缓存不属于源码。CMake 入口提供作参考，本机未安装 CMake，未验证。模型格式、依赖和许可详见 OCR_README.md、THIRD_PARTY.md。
+    ./build.ps1 -Toolchain 'E:/MSYS2/mingw64' -BundleOptions $bundle -TemporaryDirectory 'E:/nova-tmp' -UiSmoke -SkipTests
 
-    ./build.ps1 -UiSmoke -SkipTests
-
-界面副本位于 build/ui-smoke，使用独立互斥锁及同目录测试数据，禁止开启服务和恢复网络。源码可独立发布，排除 EXE、DLL、模型权重、资源暂存、build/dist/data 及账号文件；构建前按脚本准备资源。
+界面副本位于 build/ui-smoke，使用独立互斥锁及同目录测试数据，禁止开启服务和恢复网络。CMake 入口仅作参考，本机未安装 CMake，未验证；如使用请将输出放在 build/cmake 等已忽略的构建目录，并核对其资源输入参数，避免将生成文件放到源码目录。
 
 ## 验证范围
 
-正式单EXE构建通过，大小约32.95MiB；本轮完整登录、存储、验证码、SDK、系统与本地代理回归通过。单程序资源辅助测试39项及缺失资源2项已通过；隔离目录只复制测试EXE，八张验证码全部符合预期，实际ONNX/VC模块来自自动生成的缓存。同源隔离主界面首次运行显示OCR就绪，并自动创建加密空账号文件；正式管理员EXE本轮未实际启动。详细证据及成品SHA256见VALIDATION.md和dist/SHA256SUMS.txt。
+正式单EXE构建通过，大小约32.95MiB；本轮完整登录、存储、验证码、SDK、系统与本地代理回归通过。单程序资源辅助测试39项及缺失资源2项已通过；隔离目录只复制测试EXE，八张验证码全部符合预期，实际ONNX/VC模块来自自动生成的缓存。同源隔离主界面首次运行显示OCR就绪，并自动创建加密空账号文件；正式管理员EXE本轮未实际启动。详细验证记录见 VALIDATION.md；本机生成的 dist/SHA256SUMS.txt 属于已排除的发布产物。
 
 此前版本用户确认完整登录可用。本次内嵌改造未提交真实账号登录、未开启真实服务、未发送或完成真实短信验证；样本识别不代表服务器接受率。ASan/UBSan/TSan 未运行。模型未提供许可证文件，现有资料无法确认其再分发许可；源码发布可排除模型及二进制资源。
