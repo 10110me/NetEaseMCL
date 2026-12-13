@@ -1,0 +1,22 @@
+#include <windows.h>
+1 RT_MANIFEST "app.manifest"
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "080404b0"
+  BEGIN
+   VALUE "FileDescription", "nova Sauth / 4399 Login\0"
+   VALUE "FileVersion", "0.1.0\0"
+   VALUE "ProductName", "nova Login\0"
+   VALUE "LegalCopyright", "GPL-3.0-or-later\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0804, 1200
+ END
+END

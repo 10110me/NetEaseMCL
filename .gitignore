@@ -1,0 +1,6 @@
+/build/
+/dist/data/
+/dist/*.log
+/dist/*.exe
+/dist/*.dll
+*.o
