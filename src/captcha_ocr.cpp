@@ -46,16 +46,11 @@
 #include <mutex>
 #include <stdexcept>
 #include <utility>
+#include "bundled_assets.hpp"
 #include "captcha_ocr.hpp"
 
 namespace nova {
 namespace {
-std::filesystem::path executable_directory() {
-    std::vector<wchar_t> buffer(32768);
-    const DWORD count = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-    if (!count || count == buffer.size()) throw std::runtime_error("无法定位 OCR 资源目录");
-    return std::filesystem::path(std::wstring(buffer.data(), count)).parent_path();
-}
 struct ModuleDeleter { void operator()(HINSTANCE__* p) const noexcept { if (p) FreeLibrary(p); } };
 using Module = std::unique_ptr<HINSTANCE__, ModuleDeleter>;
 struct StreamDeleter { void operator()(IStream* p) const noexcept { if (p) p->Release(); } };
@@ -171,6 +166,11 @@ template <typename T> using OrtOwner = std::unique_ptr<T, OrtDeleter<T>>;
 } // namespace
 
 struct CaptchaOcr::Impl {
+    // Destruction is in reverse declaration order: ONNX objects, runtime,
+    // prerequisites, then the verified/cache-file ownership. Model resources
+    // themselves remain mapped for the complete EXE lifetime.
+    std::unique_ptr<BundledOcrAssets> bundled_assets;
+    std::vector<Module> prerequisites;
     Module module;
     const OrtApi* api = nullptr;
     OrtOwner<OrtEnv> environment{nullptr, {nullptr}};
@@ -198,20 +198,40 @@ struct CaptchaOcr::Impl {
         throw std::runtime_error(std::string(context) + "（ONNX 错误 " + std::to_string(code) + "）");
     }
     void initialize(std::filesystem::path path) {
-        if (path.empty()) path = executable_directory() / L"ocr";
-        path = std::filesystem::absolute(path);
-        std::ifstream configuration(path / L"4399ocr.json", std::ios::binary);
-        if (!configuration) throw std::runtime_error("未找到 ocr/4399ocr.json，转人工验证码");
-        const auto config = nlohmann::json::parse(configuration);
+        nlohmann::json config;
+        if (path.empty()) {
+            bundled_assets = std::make_unique<BundledOcrAssets>();
+            path = bundled_assets->runtime_directory();
+            const EmbeddedBytes configuration = bundled_assets->configuration();
+            if (!configuration.data || !configuration.size)
+                throw std::runtime_error("内置 OCR 配置为空，转人工验证码");
+            config = nlohmann::json::parse(configuration.data, configuration.data + configuration.size);
+        } else {
+            path = std::filesystem::absolute(path);
+            std::ifstream configuration(path / L"4399ocr.json", std::ios::binary);
+            if (!configuration) throw std::runtime_error("未找到外部 OCR 配置，转人工验证码");
+            config = nlohmann::json::parse(configuration);
+            if (!std::filesystem::is_regular_file(path / L"4399ocr.onnx"))
+                throw std::runtime_error("未找到外部 OCR 模型，转人工验证码");
+        }
         if (config.at("image") != nlohmann::json::array({-1, 32}) || config.at("channel") != 1 || config.at("word") != false)
             throw std::runtime_error("OCR 配置不兼容，需要灰度 32 高度的序列模型");
         charset = config.at("charset").get<std::vector<std::string>>();
         if (charset.empty() || charset.size() > 4096) throw std::runtime_error("OCR 字符表无效");
-        if (!std::filesystem::is_regular_file(path / L"4399ocr.onnx"))
-            throw std::runtime_error("未找到 ocr/4399ocr.onnx，转人工验证码");
+        if (bundled_assets) {
+            // These DLLs are verified and pinned by BundledOcrAssets. Loading
+            // each absolute path also avoids requiring a machine-wide VC redist.
+            for (const auto* filename : {L"vcruntime140.dll", L"vcruntime140_1.dll",
+                                         L"msvcp140.dll", L"msvcp140_1.dll"}) {
+                Module prerequisite(LoadLibraryExW((path / filename).c_str(), nullptr,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32));
+                if (!prerequisite) throw std::runtime_error("无法加载内置 OCR 依赖库，转人工验证码");
+                prerequisites.push_back(std::move(prerequisite));
+            }
+        }
         module.reset(LoadLibraryExW((path / L"onnxruntime.dll").c_str(), nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32));
-        if (!module) throw std::runtime_error("无法加载 OCR 运行库，请保留完整 ocr 目录并安装 VC++ x64 运行库");
+        if (!module) throw std::runtime_error("无法加载 OCR 运行库，转人工验证码");
         using GetApiBase = const OrtApiBase* (ORT_API_CALL*)();
         const FARPROC symbol = GetProcAddress(module.get(), "OrtGetApiBase");
         GetApiBase get_api = nullptr;
@@ -234,7 +254,13 @@ struct CaptchaOcr::Impl {
         check(api->SetInterOpNumThreads(options.get(), 1), "无法设置 OCR 线程");
         check(api->SetSessionGraphOptimizationLevel(options.get(), ORT_ENABLE_ALL), "无法设置 OCR 优化");
         OrtSession* raw_session = nullptr;
-        check(api->CreateSession(environment.get(), (path / L"4399ocr.onnx").c_str(), options.get(), &raw_session), "无法载入 OCR 模型");
+        if (bundled_assets) {
+            const EmbeddedBytes model = bundled_assets->model();
+            if (!model.data || !model.size) throw std::runtime_error("内置 OCR 模型为空");
+            check(api->CreateSessionFromArray(environment.get(), model.data, model.size, options.get(), &raw_session), "无法载入内置 OCR 模型");
+        } else {
+            check(api->CreateSession(environment.get(), (path / L"4399ocr.onnx").c_str(), options.get(), &raw_session), "无法载入外部 OCR 模型");
+        }
         session.reset(raw_session);
         std::size_t count = 0;
         check(api->SessionGetInputCount(session.get(), &count), "无法读取 OCR 输入");
@@ -257,7 +283,7 @@ struct CaptchaOcr::Impl {
         if (Gdiplus::GdiplusStartup(&gdiplus, &gdiplus_input, nullptr) != Gdiplus::Ok)
             throw std::runtime_error("无法初始化验证码图片解码器");
         ready = true;
-        message = std::string("本地 OCR 已就绪 · ONNX Runtime ") + base->GetVersionString();
+        message = std::string(bundled_assets ? "内置 OCR 已就绪 · ONNX Runtime " : "外部 OCR 已就绪 · ONNX Runtime ") + base->GetVersionString();
     }
     std::string recognize(const std::vector<unsigned char>& encoded) {
         std::lock_guard<std::mutex> guard(mutex);

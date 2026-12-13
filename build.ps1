@@ -1,5 +1,8 @@
 param(
     [string]$Toolchain = 'D:/MSYS2/mingw64',
+    [hashtable]$BundleOptions = @{},
+    [string]$TemporaryDirectory = 'D:/MSYS2/tmp',
+    [string]$IntegrationPython = 'C:/Python314/python.exe',
     [switch]$Debug,
     [switch]$SkipTests,
     [switch]$IntegrationTests,
@@ -11,6 +14,7 @@ $projectRoot = $PSScriptRoot
 $compiler = Join-Path $Toolchain 'bin/g++.exe'
 $windres = Join-Path $Toolchain 'bin/windres.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw "未找到 C++ 编译器：$compiler" }
+if ($BundleOptions.ContainsKey('OutputDirectory')) { throw '内置资源输出目录由构建脚本管理' }
 $buildRoot = Join-Path $projectRoot 'build'
 $distRoot = Join-Path $projectRoot 'dist'
 New-Item -ItemType Directory -Path $buildRoot,$distRoot -Force | Out-Null
@@ -19,28 +23,31 @@ $oldTemp = $env:TEMP
 $oldTmp = $env:TMP
 try {
     $env:PATH = (Join-Path $Toolchain 'bin') + ';' + $oldPath
-    $env:TEMP = 'D:/MSYS2/tmp'
-    $env:TMP = 'D:/MSYS2/tmp'
+    New-Item -ItemType Directory -Path $TemporaryDirectory -Force | Out-Null
+    $env:TEMP = $TemporaryDirectory
+    $env:TMP = $TemporaryDirectory
     Push-Location -LiteralPath $projectRoot
     try {
         & $compiler --version | Select-Object -First 1
         $resource = 'app.rc'
-        $output = 'dist/nova_login_v2.exe'
+        $output = 'dist/nova_login_single.exe'
         if ($UiSmoke) {
             (Get-Content -LiteralPath 'app.manifest' -Raw).Replace('requireAdministrator','asInvoker') | Set-Content -LiteralPath 'build/smoke.manifest' -Encoding utf8
             (Get-Content -LiteralPath 'app.rc' -Raw).Replace('app.manifest','build/smoke.manifest') | Set-Content -LiteralPath 'build/smoke.rc' -Encoding utf8
             $resource = 'build/smoke.rc'
             $output = 'build/ui-smoke/nova_login_ui_smoke.exe'
             New-Item -ItemType Directory -Path 'build/ui-smoke' -Force | Out-Null
-            if (-not (Test-Path -LiteralPath 'build/ui-smoke/ocr')) { New-Item -ItemType Junction -Path 'build/ui-smoke/ocr' -Target (Join-Path $distRoot 'ocr') | Out-Null }
         }
+        & (Join-Path $projectRoot 'prepare_bundle.ps1') -OutputDirectory $buildRoot @BundleOptions
+        & $windres '-i' 'build/embedded_payload.rc' '-o' 'build/bundled.res.o' '--codepage=65001'
+        if ($LASTEXITCODE -ne 0) { throw '编译内置资源失败' }
         & $windres '-i' $resource '-o' 'build/app.res.o' '--codepage=65001'
         if ($LASTEXITCODE -ne 0) { throw '编译资源失败' }
         $flags = @('-std=c++17','-Wall','-Wextra','-Wpedantic','-Wconversion',
-            '-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-Isrc','-Ithird_party')
+            '-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-Isrc','-Ithird_party','-Ibuild')
         if ($Debug) { $flags += @('-O0','-g3') } else { $flags += @('-O2','-DNDEBUG') }
         if ($UiSmoke) { $flags += '-DNOVA_UI_SMOKE' }
-        $sources = @('src/main.cpp','src/ui_dialogs.cpp','src/account_store.cpp','src/captcha_ocr.cpp','src/login_flow.cpp','src/sdk_verification.cpp','src/protocol.cpp','src/auth4399.cpp','src/proxy.cpp','src/system_integration.cpp','build/app.res.o')
+        $sources = @('src/main.cpp','src/ui_dialogs.cpp','src/account_store.cpp','src/bundled_assets.cpp','src/captcha_ocr.cpp','src/login_flow.cpp','src/sdk_verification.cpp','src/protocol.cpp','src/auth4399.cpp','src/proxy.cpp','src/system_integration.cpp','build/app.res.o','build/bundled.res.o')
         $libs = @('-lssl','-lcrypto','-lz','-lwinpthread',
             '-lwinhttp','-lbcrypt','-lcrypt32','-ldnsapi','-lws2_32','-lgdi32','-lgdiplus',
             '-lole32','-luuid','-lcomctl32','-lcomdlg32','-lshell32','-ladvapi32','-luser32')
@@ -62,12 +69,13 @@ try {
             if ($LASTEXITCODE -ne 0) { throw '系统集成纯函数测试构建失败' }
             & (Join-Path $buildRoot 'system_integration_tests.exe')
             if ($LASTEXITCODE -ne 0) { throw '系统集成纯函数测试未通过' }
-            foreach ($target in @('account_store','login_flow','captcha_ocr','sdk_verification')) {
+            foreach ($target in @('account_store','login_flow','captcha_ocr','sdk_verification','bundled_assets')) {
                 $extraSources = switch ($target) {
                     'account_store' { @('src/account_store.cpp') }
                     'login_flow' { @('src/login_flow.cpp','src/auth4399.cpp','src/sdk_verification.cpp') }
-                    'captcha_ocr' { @('src/captcha_ocr.cpp') }
+                    'captcha_ocr' { @('src/captcha_ocr.cpp','src/bundled_assets.cpp','build/bundled.res.o') }
                     'sdk_verification' { @('src/sdk_verification.cpp') }
+                    'bundled_assets' { @('src/bundled_assets.cpp','build/bundled.res.o') }
                 }
                 $testArgs = $flags + @('-static','-static-libgcc','-static-libstdc++',('tests/'+$target+'_tests.cpp')) + $extraSources + @('-o',('build/'+$target+'_tests.exe')) + $libs
                 & $compiler @testArgs
@@ -81,7 +89,7 @@ try {
                     '-o','build/proxy_integration.exe') + $libs
                 & $compiler @proxyTests
                 if ($LASTEXITCODE -ne 0) { throw '代理集成测试构建失败' }
-                & 'C:/Python314/python.exe' -u tests/run_proxy_integration.py
+                & $IntegrationPython -u tests/run_proxy_integration.py
                 if ($LASTEXITCODE -ne 0) { throw '代理集成测试未通过' }
             }
         }

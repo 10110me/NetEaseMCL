@@ -342,7 +342,10 @@ public:
             SetWindowPos(control(id),previous,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
             previous=control(id);
         }
-        try {data=store.load();} catch(const std::exception& e){storageHealthy=false;append_log(L"账号读取失败："+wide(e.what()));}
+        try {
+            data=store.load();
+            if(!std::filesystem::exists(store.path())) store.save(data);
+        } catch(const std::exception& e){storageHealthy=false;append_log(L"账号读取或初始化失败："+wide(e.what()));}
         set(OcrState,ocr.available()?L"验证码：本地 OCR · 自动三次后人工输入":L"验证码：OCR 不可用 · 将使用人工输入");
         if(!ocr.available()) append_log(L"OCR："+wide(ocr.status()));
         refresh_list();layout();

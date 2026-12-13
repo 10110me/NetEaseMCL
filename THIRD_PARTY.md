@@ -1,20 +1,14 @@
-# Third-party sources
+# Third-party sources and bundled resources
 
-- WPFLauncher_Hook, commit 28dac89e8671f4da300bd2e39cfd2400b3178c48,
-  https://github.com/daijunhaoMinecraft/WPFLauncher_Hook .
-  X19 wire format and 4399 OAuth behavior were ported from its C# sources.
-  This project is provided under GPL-3.0-or-later; see LICENSE.
-- nlohmann/json 3.11.3, MIT. Vendored at third_party/json.hpp, original license
-  at third_party/nlohmann-LICENSE.MIT.
-  Header SHA256: 9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6.
-- OpenSSL 3.5.2, Apache-2.0, supplied by the user's MSYS2 mingw64 installation.
-  The release build links its static libraries. See third_party/OpenSSL-LICENSE.txt.
-- GCC libstdc++/libgcc runtime libraries, GCC Runtime Library Exception.
+- WPFLauncher_Hook, commit28dac89e8671f4da300bd2e39cfd2400b3178c48, github.com/daijunhaoMinecraft/WPFLauncher_Hook. X19 wire format,4399 OAuth behavior and SDK security-response handling were adapted from its C# sources. This project is GPL-3.0-or-later; see LICENSE. The single EXE embeds that text as PROJECT-LICENSE.txt.
+- nlohmann/json3.11.3, MIT. Header third_party/json.hpp, license third_party/nlohmann-LICENSE.MIT. Header SHA2569bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6. Its license is embedded and extracted as nlohmann-LICENSE.MIT.
+- OpenSSL3.5.2, Apache-2.0, supplied by the existing MSYS2 mingw64 installation and statically linked. License third_party/OpenSSL-LICENSE.txt is embedded with the same name.
+- GCC libstdc++/libgcc runtime libraries, GCC Runtime Library Exception; release links the native C++ runtime statically.
+- ONNX Runtime1.32.0 Windows x64 CPU, MIT. The exact onnxruntime.dll and onnxruntime_providers_shared.dll payloads, original LICENSE and ThirdPartyNotices.txt are prepared by prepare_ocr.ps1 with pinned DLL hashes. The single EXE embeds them; notices are extracted as ONNX-LICENSE.txt and ONNX-ThirdPartyNotices.txt. C API v1.22/API22 headers are vendored under third_party/onnxruntime; this ABI was exercised with the bundled runtime.
+- Microsoft Visual C++ x64 release runtime14.51.36247.0: vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll and msvcp140_1.dll. prepare_bundle.ps1 uses the genuine installed Visual Studio Redist directory and checks pinned hashes; Microsoft signatures and the normal/delay dependency closure were audited locally. These four DLLs are embedded and extracted beside ONNX Runtime, so the application does not require a preinstalled VC redistributable. Windows UCRT/API-set/system libraries remain operating-system dependencies. MSVC-Redist.txt preserves the installed Redist notice, which points to the applicable Microsoft redistribution terms; it is not a replacement license granting new rights.
+- User-provided4399ocr ONNX model and charset. Their exact hashes are pinned in prepare_ocr.ps1/prepare_bundle.ps1. No model license file was supplied, so its redistribution permission is unknown from the available material. The local executable contains the supplied assets; a source-only release may exclude model weights, native binaries and generated resource payloads.
+- OCR preprocessing was checked against published ddddocr1.4.11 behavior. The Lanczos/CTC implementation and native ONNX C API integration are C++; the application uses no Python code or Python runtime.
 
-The inspected reference executable and its DLLs are not included or loaded by
-this implementation. Its local proxy behavior was used only as a compatibility
-reference; no embedded certificate, key, code or account data is redistributed.
+Current embedded bundle e68a774858f099cbe1994a6a contains14resources: model, charset, six native runtime DLLs and six license/notice texts. Model and charset remain mapped inside the EXE. Runtime DLLs and notices are extracted to data/runtime/<bundle-id>/ and verified before loading. Source repositories need not contain generated resources or any runtime account/cache files; the preparation scripts describe the required external build inputs.
 
-- ONNX Runtime Windows x64 CPU 1.32.0, MIT; exact runtime LICENSE and ThirdPartyNotices.txt are in dist/ocr. C API v1.22/API22 header is vendored under third_party/onnxruntime, ABI backward compatibility tested with this runtime.
-- User-provided 4399ocr ONNX model and charset copied from D:/我的python项目/4399Cookies/4399ocr. No model license file was supplied; this local package preserves the user's assets.
-- OCR preprocessing compatibility checked against published ddddocr 1.4.11 source; custom Lanczos/CTC implementation and native ONNX C API integration are in src/captcha_ocr.cpp. No Python code or runtime is used by the application.
+The inspected reference executable and its DLLs are neither included nor loaded. Its external proxy behavior served as a compatibility reference only; no certificate, private key, embedded code or account data from that executable is redistributed.

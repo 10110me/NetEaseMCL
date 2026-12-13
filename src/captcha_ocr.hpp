@@ -8,8 +8,10 @@
 namespace nova {
 
 // Owns the CPU inference session and the dynamically loaded ONNX Runtime.
-// The default asset directory is <executable directory>/ocr. Initialization
-// failure is reported by status(); recognition throws a credential-free error.
+// The default uses model/configuration embedded in this EXE and verifies and
+// extracts its bundled runtime to data/runtime. An explicit directory is only
+// for external developer assets. Initialization failure is reported by status();
+// recognition throws a credential-free error.
 // Inference calls are serialized. Keep this object alive until workers finish.
 class CaptchaOcr {
 public:
