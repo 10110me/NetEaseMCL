@@ -3,4 +3,6 @@
 /dist/*.log
 /dist/*.exe
 /dist/*.dll
+/dist/ocr/
 *.o
+/tests/*.exe

@@ -95,9 +95,55 @@ void save_state(const Json& value) {
         throw failure("无法保存网络恢复记录");
 }
 
+// File operations are supplied by the still-open, write-exclusive handle. Keeping
+// the complete-write and rollback logic separate also permits failure tests that
+// never open the system hosts file.
+template <typename Operations>
+void write_contents(const std::string& bytes, Operations& operations) {
+    if (!operations.rewind()) throw failure("无法定位 hosts 写入位置");
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto remaining = static_cast<DWORD>(bytes.size() - offset);
+        DWORD count = 0;
+        if (!operations.write(bytes.data() + offset, remaining, count))
+            throw failure("写入 hosts 失败");
+        if (!count || count > remaining) throw failure("写入 hosts 不完整", ERROR_WRITE_FAULT);
+        offset += count;
+    }
+    if (!operations.truncate()) throw failure("截断 hosts 失败");
+    if (!operations.flush()) throw failure("保存 hosts 失败");
+}
+
+template <typename Operations>
+void replace_verified_contents(const std::string& original, const std::string& replacement, Operations& operations) {
+    try { write_contents(replacement, operations); }
+    catch (const std::exception& error) {
+        const std::string reason = error.what();
+        // The same handle still excludes other writers. Restore only the exact
+        // original bytes that were verified before the first write.
+        try { write_contents(original, operations); }
+        catch (const std::exception& rollback) {
+            throw std::runtime_error(reason + "；hosts 原字节回滚失败，未清理恢复记录：" + rollback.what());
+        }
+        throw std::runtime_error(reason + "；已回滚 hosts 原字节，请重试本次操作");
+    }
+}
+
+struct HostsFileOperations {
+    HANDLE file;
+    bool rewind() {
+        LARGE_INTEGER zero{};
+        return SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) != FALSE;
+    }
+    bool write(const char* bytes, DWORD length, DWORD& count) { return WriteFile(file, bytes, length, &count, nullptr) != FALSE; }
+    bool truncate() { return SetEndOfFile(file) != FALSE; }
+    bool flush() { return FlushFileBuffers(file) != FALSE; }
+};
+
 // Replace the contents in place, retaining the system file's ACL and attributes.
 // Refuse to overwrite an independently changed hosts file.
 void replace_hosts(const std::string& expected, const std::string& replacement) {
+    if (replacement.size() > maxHostsSize) throw std::runtime_error("更新后的 hosts 文件超出大小限制，未作修改");
     const auto path = hosts_path();
     Handle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -111,11 +157,8 @@ void replace_hosts(const std::string& expected, const std::string& replacement) 
     if (!current.empty() && (!ReadFile(file.get(), current.data(), static_cast<DWORD>(current.size()), &count, nullptr) || count != current.size()))
         throw failure("读取 hosts 不完整");
     if (current != expected) throw std::runtime_error("hosts 已被其他程序修改，请重试本次操作");
-    LARGE_INTEGER zero{};
-    if (!SetFilePointerEx(file.get(), zero, nullptr, FILE_BEGIN)) throw failure("无法定位 hosts 写入位置");
-    if (!replacement.empty() && (!WriteFile(file.get(), replacement.data(), static_cast<DWORD>(replacement.size()), &count, nullptr) || count != replacement.size()))
-        throw failure("写入 hosts 不完整，请使用恢复网络功能");
-    if (!SetEndOfFile(file.get()) || !FlushFileBuffers(file.get())) throw failure("保存 hosts 失败，请使用恢复网络功能");
+    HostsFileOperations operations{file.get()};
+    replace_verified_contents(current, replacement, operations);
 }
 
 struct HostsText {
@@ -308,8 +351,39 @@ Json load_state() {
     return state;
 }
 
+template <typename FlushDns, typename RemoveCertificate, typename RemoveState>
+void finish_cleanup(bool hostsChanged, bool hasState, FlushDns&& flushDns,
+                    RemoveCertificate&& removeCertificate, RemoveState&& removeState) {
+    // A previous attempt may have removed the block but failed to flush DNS.
+    // A surviving journal requires another flush before trust/journal removal.
+    if (hostsChanged || hasState) flushDns();
+    removeCertificate();
+    removeState();
+}
+
+void verify_pending_hosts(const Json* state, const std::string& current, const std::string& original) {
+    if (!state || !state->value("hosts_write_pending", false)) return;
+    // A crash or failed write/rollback may leave no recognizable marker at all.
+    // During this narrow phase only exact pre-write or fully-written bytes are
+    // safe to clean automatically. Preserve the journal on every other shape.
+    auto expected = HostsText::decode(original);
+    const std::string newline = expected.text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+    if (!expected.text.empty() && expected.text.back() != '\n') expected.text += newline;
+    expected.text += std::string(beginMarker) + newline + "127.0.0.1 " + domain + newline + endMarker + newline;
+    if (current != original && current != expected.encode())
+        throw std::runtime_error("上次 hosts 写入未完成且原字节回滚未确认，已保留恢复记录和 hosts.before 备份；请核对 hosts 后重试恢复");
+}
+
 void cleanup(const Json* state) {
     const auto before = read_file(hosts_path());
+    if (state && state->value("hosts_cleanup_pending", false)) {
+        const auto previous = read_file(data_path() / L"hosts.cleanup-before");
+        const auto intended = read_file(data_path() / L"hosts.cleanup-after");
+        if (before != previous && before != intended)
+            throw std::runtime_error("上次 hosts 恢复写入未完成且原字节回滚未确认，已保留恢复记录和 hosts.cleanup-before 备份；请核对 hosts 后重试恢复");
+    }
+    if (state && state->value("hosts_write_pending", false))
+        verify_pending_hosts(state, before, read_file(data_path() / L"hosts.before"));
     auto hosts = HostsText::decode(before);
     bool removeSeparator = false;
     if (state && state->value("separator_added", false)) {
@@ -327,17 +401,35 @@ void cleanup(const Json* state) {
         } catch (const std::exception&) { /* Keep the separator if backup is unavailable. */ }
     }
     const auto restored = remove_own_block(hosts.text, removeSeparator);
-    if (restored != hosts.text) {
+    const bool hostsChanged = restored != hosts.text;
+    if (hostsChanged) {
         hosts.text = restored;
-        replace_hosts(before, hosts.encode());
-        flush_dns();
+        const auto replacement = hosts.encode();
+        Json recoveryState;
+        if (state) {
+            // Journal both exact endpoints before an in-place recovery write.
+            // A second failure must not turn marker absence into false success.
+            write_regular_file(data_path() / L"hosts.cleanup-before", before);
+            write_regular_file(data_path() / L"hosts.cleanup-after", replacement);
+            recoveryState = *state;
+            recoveryState["hosts_cleanup_pending"] = true;
+            save_state(recoveryState);
+        }
+        replace_hosts(before, replacement);
+        if (state) {
+            recoveryState["hosts_cleanup_pending"] = false;
+            save_state(recoveryState);
+        }
     }
-    if (state && state->value("certificate_owned", false)) remove_certificate(state->at("certificate_sha1").get<std::string>());
-    if (state) {
-        std::error_code error;
-        fs::remove(state_path(), error);
-        if (error) throw std::runtime_error("网络配置已恢复，但无法删除恢复记录：" + error.message());
-    }
+    finish_cleanup(hostsChanged, state != nullptr, [] { flush_dns(); }, [&] {
+        if (state && state->value("certificate_owned", false)) remove_certificate(state->at("certificate_sha1").get<std::string>());
+    }, [&] {
+        if (state) {
+            std::error_code error;
+            fs::remove(state_path(), error);
+            if (error) throw std::runtime_error("网络配置已恢复，但无法删除恢复记录：" + error.message());
+        }
+    });
 }
 
 std::wstring registry_string(HKEY key, const wchar_t* name) {
@@ -485,7 +577,7 @@ void LoginRedirect::activate(const std::string& certificatePem) {
     fs::create_directories(data_path());
     write_regular_file(data_path() / L"hosts.before", before);
     Json state{{"version", 1}, {"certificate_sha1", hash}, {"certificate_owned", certificateOwned},
-               {"separator_added", separatorAdded}, {"hosts_intent", true}};
+               {"separator_added", separatorAdded}, {"hosts_intent", true}, {"hosts_write_pending", true}};
     save_state(state);
     // From this point a failed rollback is still an owned active operation.
     // Keep this true until cleanup succeeds so callers retain the live proxy.
@@ -495,6 +587,8 @@ void LoginRedirect::activate(const std::string& certificatePem) {
                                                                  encoded.data(), static_cast<DWORD>(encoded.size()), CERT_STORE_ADD_NEW, nullptr))
             throw failure("无法信任本次代理证书");
         replace_hosts(before, hosts.encode());
+        state["hosts_write_pending"] = false;
+        save_state(state);
         flush_dns();
         impl_->active = true;
     } catch (const std::exception& error) {

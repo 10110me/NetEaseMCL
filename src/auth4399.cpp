@@ -1,5 +1,6 @@
 // 4399 OAuth flow adapted from WPFLauncher_Hook (GPL-3.0), commit 28dac89.
 #include "auth4399.hpp"
+#include "login_flow.hpp"
 #include "../third_party/json.hpp"
 
 #ifndef NOMINMAX
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -241,6 +243,37 @@ struct FormBuffer {
 
 } // namespace
 
+AuthErrorKind classify_4399_rejection(const std::string& body) {
+    // JSON may escape the Chinese error text as \uXXXX. Decode strings for
+    // classification, while retaining the old exact body match for HTML.
+    std::string text = body;
+    const auto parsed = Json::parse(body, nullptr, false);
+    if (!parsed.is_discarded()) {
+        const auto collect = [&text](const auto& self, const Json& item, unsigned depth) -> void {
+            if (depth > 8U) return;
+            if (item.is_string()) { text += '\n'; text += item.get<std::string>(); }
+            else if (item.is_object() || item.is_array()) {
+                for (const auto& child : item) self(self, child, depth + 1U);
+            }
+        };
+        collect(collect, parsed, 0U);
+    }
+    const auto contains = [&text](std::initializer_list<const char*> terms) {
+        return std::any_of(terms.begin(), terms.end(), [&text](const char* term) {
+            return text.find(term) != std::string::npos;
+        });
+    };
+    if (contains({"密码错误", "密码不正确", "账号或密码错误", "帐号或密码错误",
+                  "用户名或密码错误", "用户名不存在", "账号不存在", "帐号不存在"}))
+        return AuthErrorKind::CredentialsRejected;
+    if (contains({"安全验证", "短信验证", "手机验证", "账号已被锁定", "帐号已被锁定",
+                  "账号被封", "帐号被封", "登录过于频繁", "操作过于频繁", "滑块验证"}))
+        return AuthErrorKind::SecurityRequired;
+    if (contains({"验证码错误", "验证码不正确", "验证码已失效", "验证码已过期", "验证码过期"}))
+        return AuthErrorKind::CaptchaRejected;
+    return AuthErrorKind::ServerRejected;
+}
+
 struct Auth4399::Impl {
     InternetHandle session;
     std::mutex operation_mutex;
@@ -352,9 +385,13 @@ Auth4399::Captcha Auth4399::fetch_captcha() {
 }
 
 std::string Auth4399::login(const std::string& username, const std::string& password,
-    const std::string& captcha_code, const std::function<void(const std::string&)>& log) {
+    const std::string& captcha_code, const std::function<void(const std::string&)>& log,
+    const std::function<bool(const SdkCheckResult&)>& verification,
+    const std::function<bool()>& cancelled) {
     if (!impl_) throw std::runtime_error("4399 会话已移动");
-    const std::lock_guard<std::mutex> lock(impl_->operation_mutex);
+    std::unique_lock<std::mutex> lock(impl_->operation_mutex);
+    const auto check_cancel = [&cancelled] { if (cancelled && cancelled()) throw LoginCancelled(); };
+    check_cancel();
     if (username.empty() || password.empty()) throw std::runtime_error("请输入 4399 账号和密码");
     if (username.size() > 1024U || password.size() > 4096U || username.find('\0') != std::string::npos ||
         password.find('\0') != std::string::npos) throw std::runtime_error("账号或密码格式无效");
@@ -367,6 +404,7 @@ std::string Auth4399::login(const std::string& username, const std::string& pass
 
     report(log, "正在取得 4399 OAuth 参数…");
     const auto bootstrap = impl_->request(kRedirectUri, L"GET", navigation_headers());
+    check_cancel();
     require_http_success(bootstrap, "取得 OAuth 参数");
     const auto bootstrap_json = parse_object(bootstrap.body(), "4399 OAuth");
     const auto oauth_url = scalar_string(bootstrap_json, "result");
@@ -381,6 +419,7 @@ std::string Auth4399::login(const std::string& username, const std::string& pass
     if (client_id.empty() || oauth_state.empty())
         throw std::runtime_error("4399 OAuth 参数不完整，请刷新验证码重试");
     const auto priming = impl_->request(oauth_url, L"GET", navigation_headers(kRedirectUri));
+    check_cancel();
     require_http_success(priming, "建立 4399 会话");
 
     FormBuffer form;
@@ -399,21 +438,28 @@ std::string Auth4399::login(const std::string& username, const std::string& pass
     report(log, "正在提交 4399 登录…");
     Response result;
     for (unsigned attempt = 0; attempt < 20U; ++attempt) {
+        check_cancel();
         result = impl_->request("https://ptlogin.4399.com/oauth2/loginAndAuthorize.do?channel=&sdk=op&sdk_version=3.18.0.682",
                                 L"POST", login_headers, form.value, false);
+        check_cancel();
         if (result.status != 202U) break;
         if (attempt + 1U < 20U) {
             report(log, "4399 服务繁忙，正在重试…");
-            Sleep(1000);
+            for (unsigned tick = 0; tick < 20U; ++tick) { check_cancel(); Sleep(50); }
         }
     }
     if (result.status == 202U) throw std::runtime_error("4399 服务繁忙，请稍后重新获取验证码再试");
     if (result.status >= 400U) require_http_success(result, "4399 登录");
     const auto body = result.body();
-    if (body.find("验证码错误") != std::string::npos)
-        throw std::runtime_error("验证码错误，请重新获取验证码");
+    if (classify_4399_rejection(body) == AuthErrorKind::CaptchaRejected)
+        throw AuthError(AuthErrorKind::CaptchaRejected, "验证码错误或已过期，请重新获取验证码");
     if (result.location.empty() || (result.status != 302U && result.status != 303U && !body.empty())) {
-        throw std::runtime_error("4399 未接受登录，请检查账号、密码和验证码后重试");
+        const auto kind = classify_4399_rejection(body);
+        if (kind == AuthErrorKind::CredentialsRejected)
+            throw AuthError(kind, "4399 账号或密码不正确，请修改账号信息后重试");
+        if (kind == AuthErrorKind::SecurityRequired)
+            throw AuthError(kind, "4399 要求账号安全验证或限制了请求，请完成验证后重试");
+        throw AuthError(kind, "4399 未接受登录，请检查账号、密码或账号安全状态后重试");
     }
     auto callback_url = result.location;
     if (!callback_url.empty() && callback_url.front() == '/') callback_url = "https://ptlogin.4399.com" + callback_url;
@@ -422,6 +468,7 @@ std::string Auth4399::login(const std::string& username, const std::string& pass
         throw std::runtime_error("4399 返回了未预期的回调域名");
     report(log, "正在读取 4399 登录回调…");
     const auto callback = impl_->request(callback_url, L"GET", navigation_headers("https://ptlogin.4399.com/"));
+    check_cancel();
     require_http_success(callback, "4399 登录回调");
     const auto callback_json = parse_object(callback.body(), "4399 回调");
     const auto callback_result = callback_json.find("result");
@@ -438,19 +485,30 @@ std::string Auth4399::login(const std::string& username, const std::string& pass
         {"sessionid", state}, {"udid", random_hex(8)}, {"deviceid", "4399_Gen"}
     };
     const auto sauth_text = sauth.dump();
+    lock.unlock();
     report(log, "正在向网易 SDK 提交渠道凭据…");
-    const auto sdk = impl_->request("https://mgbsdk.matrix.netease.com/x19/sdk/uni_sauth", L"POST",
-        base_headers() + L"Accept: application/json\r\nContent-Type: application/json; charset=utf-8\r\n",
-        sauth_text, false);
-    require_http_success(sdk, "网易 SDK 渠道校验");
-    const auto sdk_json = parse_object(sdk.body(), "网易 SDK");
-    const auto code = sdk_json.find("code");
-    if (code == sdk_json.end() || !code->is_number_integer())
-        throw std::runtime_error("网易 SDK 未返回明确校验结果，请重试");
-    if (*code != 200)
-        throw std::runtime_error("网易 SDK 拒绝渠道凭据（code=" + code->dump() + "），请完成账号安全验证后重新登录");
+    SdkVerificationCallbacks callbacks;
+    // No session lock is held while a human verification window is open.
+    callbacks.check = [this](const std::string& exact_sauth) {
+        return check_sauth(exact_sauth);
+    };
+    callbacks.prompt = verification; callbacks.log = log; callbacks.cancelled = cancelled;
+    verify_sauth_interactively(sauth_text, callbacks);
     report(log, "4399 渠道凭据已取得，等待启动器完成登录");
     return sauth_text;
+}
+
+SdkCheckResult Auth4399::check_sauth(const std::string& sauth) {
+    if (!impl_) throw std::runtime_error("4399 会话已移动");
+    const std::lock_guard<std::mutex> lock(impl_->operation_mutex);
+    if (sauth.empty() || sauth.size() > kMaxResponse) throw std::runtime_error("Sauth 为空或过大");
+    parse_object(sauth, "Sauth");
+    const auto sdk = impl_->request("https://mgbsdk.matrix.netease.com/x19/sdk/uni_sauth", L"POST",
+        base_headers() + L"Accept: application/json\r\nContent-Type: application/json; charset=utf-8\r\n",
+        sauth, false);
+    const auto result = parse_sdk_check(sdk.body());
+    if (result.accepted) require_http_success(sdk, "网易 SDK 渠道校验");
+    return result;
 }
 
 } // namespace nova

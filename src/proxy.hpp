@@ -11,6 +11,7 @@ namespace nova {
 class LoginProxy {
 public:
     using Log = std::function<void(const std::string&)>;
+    using LoginFailure = std::function<void(const std::string& sauth)>;
 
     explicit LoginProxy(Log log = {});
     ~LoginProxy();
@@ -20,6 +21,10 @@ public:
     void start(const std::string& sauth, unsigned short port = 8443);
     void stop();
     void set_sauth(const std::string& sauth);
+    // Runs on a proxy worker after the original response was sent. Callbacks
+    // must post to the UI rather than block or perform network requests. The
+    // owning credential string is valid for the callback duration; copy to retain.
+    void set_login_failure_callback(LoginFailure callback);
     bool running() const;
     std::string certificate_pem() const;
 

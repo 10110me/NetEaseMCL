@@ -18,6 +18,7 @@
 
 #include "proxy.hpp"
 #include "protocol.hpp"
+#include "../third_party/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -145,10 +146,29 @@ std::pair<SslContext, std::string> make_tls_context() {
     return {std::move(context), std::string(data, static_cast<std::size_t>(length))};
 }
 
+void wait_tls(SSL* ssl, int error, Clock::time_point deadline) {
+    if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) throw std::runtime_error("TLS connection closed or I/O failed");
+    auto* active = static_cast<std::atomic<bool>*>(SSL_get_app_data(ssl));
+    const SOCKET socket = static_cast<SOCKET>(SSL_get_fd(ssl));
+    for (;;) {
+        if ((active && !active->load()) || Clock::now() >= deadline) throw std::runtime_error("TLS I/O canceled or deadline exceeded");
+        fd_set readable, writable; FD_ZERO(&readable); FD_ZERO(&writable);
+        if (error == SSL_ERROR_WANT_READ) FD_SET(socket, &readable); else FD_SET(socket, &writable);
+        timeval interval{0, 100000};
+        const int available = select(0, &readable, &writable, nullptr, &interval);
+        if (available == SOCKET_ERROR) throw std::runtime_error("TLS socket wait failed");
+        if (available > 0) return;
+    }
+}
+void tls_handshake(SSL* ssl) {
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    for (;;) { const int result = SSL_accept(ssl); if (result == 1) return; wait_tls(ssl, SSL_get_error(ssl, result), deadline); }
+}
 void tls_write(SSL* ssl, const unsigned char* bytes, std::size_t size) {
+    const auto deadline = Clock::now() + std::chrono::seconds(30);
     while (size) {
         const int count = SSL_write(ssl, bytes, static_cast<int>(std::min<std::size_t>(size, INT_MAX)));
-        if (count <= 0) throw std::runtime_error("TLS write failed");
+        if (count <= 0) { wait_tls(ssl, SSL_get_error(ssl, count), deadline); continue; }
         bytes += count; size -= static_cast<std::size_t>(count);
     }
 }
@@ -184,9 +204,11 @@ private:
     void fill() {
         if (Clock::now() > deadline_) throw std::runtime_error("HTTP read deadline exceeded");
         std::array<unsigned char, 8192> bytes{};
-        const int count = SSL_read(ssl_, bytes.data(), static_cast<int>(bytes.size()));
-        if (count <= 0) throw std::runtime_error("TLS read failed or connection closed");
-        buffer_.insert(buffer_.end(), bytes.begin(), bytes.begin() + count);
+        for (;;) {
+            const int count = SSL_read(ssl_, bytes.data(), static_cast<int>(bytes.size()));
+            if (count <= 0) { wait_tls(ssl_, SSL_get_error(ssl_, count), deadline_); continue; }
+            buffer_.insert(buffer_.end(), bytes.begin(), bytes.begin() + count); break;
+        }
     }
     static constexpr std::array<unsigned char, 2> crlf{{'\r', '\n'}};
     SSL* ssl_; Bytes buffer_; Clock::time_point deadline_;
@@ -252,6 +274,24 @@ std::set<std::string> excluded_headers(const Headers& headers) {
     return names;
 }
 struct Response { unsigned status = 502; std::string reason = "Bad Gateway"; Headers headers; Bytes body; };
+bool failed_login_response(const Response& response) noexcept {
+    if (response.status >= 400) return true;
+    const auto nonzero_code = [](const std::string& plain) {
+        const auto document = nlohmann::json::parse(plain, nullptr, false);
+        if (!document.is_object()) return false;
+        const auto code = document.find("code");
+        // The host response contract is an integer; strings, booleans, doubles,
+        // null and absent codes cannot establish a business failure.
+        return code != document.end() && code->is_number_integer() && *code != 0;
+    };
+    try {
+        if (nonzero_code(std::string(response.body.begin(), response.body.end()))) return true;
+        if (response.body.size() >= 33 && (response.body.size() - 17) % 16 == 0) {
+            try { return nonzero_code(x19_decrypt(response.body)); } catch (...) {}
+        }
+    } catch (...) {}
+    return false;
+}
 
 std::wstring query_header(HINTERNET request, DWORD info) {
     DWORD bytes = 0;
@@ -329,23 +369,34 @@ struct LoginProxy::Impl {
     std::condition_variable ready; std::deque<SOCKET> queue; std::set<SOCKET> clients;
     std::vector<std::thread> workers; std::thread accept_thread;
     SOCKET listener = INVALID_SOCKET;
-    SslContext context; std::string pem, sauth; Endpoint endpoint;
+    SslContext context; std::string pem, sauth; Endpoint endpoint; LoginFailure login_failure;
 
     void emit(const std::string& message) noexcept { try { if (log) log(message); } catch (...) {} }
+    void notify_login_failure(const std::string& used_sauth) noexcept {
+        try {
+            LoginFailure callback;
+            { std::lock_guard<std::mutex> lock(state_mutex); callback = login_failure; }
+            if (callback) callback(used_sauth);
+        } catch (...) { /* Callback failure must never alter an already sent response. */ }
+    }
     void release_client(SOCKET socket) noexcept {
         { std::lock_guard<std::mutex> lock(clients_mutex); clients.erase(socket); }
         shutdown(socket, SD_BOTH); closesocket(socket);
     }
     void handle(SOCKET socket) {
         Ssl ssl(SSL_new(context.get()), SSL_free);
-        if (!ssl || SSL_set_fd(ssl.get(), static_cast<int>(socket)) != 1 || SSL_accept(ssl.get()) != 1) return;
+        if (!ssl || SSL_set_fd(ssl.get(), static_cast<int>(socket)) != 1) return;
+        SSL_set_app_data(ssl.get(), &active);
+        tls_handshake(ssl.get());
         try {
             Request request = read_request(ssl.get());
             const auto query = request.target.find('?');
+            std::string used_sauth;
             if (request.target.substr(0, query) == "/login-otp") {
                 if (request.method != "POST") throw std::runtime_error("Login endpoint requires POST");
                 for (const auto& header : request.headers) if (lower(header.first) == "content-encoding" && lower(header.second) != "identity") throw std::runtime_error("Compressed login request is unsupported");
                 std::string selected; { std::lock_guard<std::mutex> lock(state_mutex); selected = sauth; }
+                used_sauth = selected;
                 bool encrypted = false;
                 std::string updated;
                 // An IV can begin with '{', and valid plaintext can have the
@@ -366,7 +417,10 @@ struct LoginProxy::Impl {
             }
             const auto response = forward(request, endpoint);
             send_response(ssl.get(), response, request.method == "HEAD");
-            if (request.target.substr(0, query) == "/login-otp") emit("原服务器登录响应 HTTP " + std::to_string(response.status) + " 已转回启动器");
+            if (request.target.substr(0, query) == "/login-otp") {
+                emit("原服务器登录响应 HTTP " + std::to_string(response.status) + " 已转回启动器");
+                if (failed_login_response(response)) notify_login_failure(used_sauth);
+            }
         } catch (const std::exception& error) {
             emit(std::string("代理请求失败：") + error.what());
             try {
@@ -389,11 +443,22 @@ struct LoginProxy::Impl {
             release_client(socket);
         }
     }
-    void accept_loop() noexcept {
-        const SOCKET listening = listener;
+    void accept_loop(SOCKET listening) noexcept {
         while (active.load()) {
+            fd_set readable; FD_ZERO(&readable); FD_SET(listening, &readable);
+            timeval interval{0, 200000};
+            const int available = select(0, &readable, nullptr, nullptr, &interval);
+            if (!active.load()) break;
+            if (available == 0) continue;
+            if (available == SOCKET_ERROR) { if (active.load()) emit("代理监听等待失败"); break; }
             SOCKET socket = accept(listening, nullptr, nullptr);
-            if (socket == INVALID_SOCKET) { if (active.load()) emit("代理接收连接失败"); break; }
+            if (socket == INVALID_SOCKET) {
+                if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+                if (active.load()) emit("代理接收连接失败");
+                break;
+            }
+            u_long nonblocking = 1;
+            if (ioctlsocket(socket, FIONBIO, &nonblocking) != 0) { closesocket(socket); continue; }
             DWORD timeout = 10000;
             if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0 || setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0) { closesocket(socket); continue; }
             {
@@ -429,16 +494,20 @@ void LoginProxy::start(const std::string& sauth, unsigned short port) {
     if (impl_->listener == INVALID_SOCKET) throw std::runtime_error("Proxy socket creation failed");
     BOOL exclusive = TRUE;
     if (setsockopt(impl_->listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0) { impl_->stop_locked(); throw std::runtime_error("Proxy exclusive socket setup failed"); }
+    u_long nonblocking = 1;
+    if (ioctlsocket(impl_->listener, FIONBIO, &nonblocking) != 0) { impl_->stop_locked(); throw std::runtime_error("Proxy nonblocking listener setup failed"); }
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(port); address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(impl_->listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR || listen(impl_->listener, 16) == SOCKET_ERROR) { impl_->stop_locked(); throw std::runtime_error("Proxy port is occupied or cannot be bound"); }
     impl_->active.store(true);
     try {
         for (unsigned i = 0; i < worker_count; ++i) impl_->workers.emplace_back([this] { impl_->worker(); });
-        impl_->accept_thread = std::thread([this] { impl_->accept_loop(); });
+        const SOCKET listening = impl_->listener;
+        impl_->accept_thread = std::thread([this, listening] { impl_->accept_loop(listening); });
     } catch (...) { impl_->stop_locked(); throw; }
 }
 void LoginProxy::stop() { if (impl_) { std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex); impl_->stop_locked(); } }
 void LoginProxy::set_sauth(const std::string& sauth) { const auto normalized = normalize_sauth(sauth); std::lock_guard<std::mutex> lock(impl_->state_mutex); impl_->sauth = normalized; }
+void LoginProxy::set_login_failure_callback(LoginFailure callback) { std::lock_guard<std::mutex> lock(impl_->state_mutex); impl_->login_failure = std::move(callback); }
 bool LoginProxy::running() const { return impl_->active.load(); }
 std::string LoginProxy::certificate_pem() const { std::lock_guard<std::mutex> lock(impl_->state_mutex); return impl_->pem; }
 void LoginProxy::set_upstream_ip(const std::string& ipv4) { configure_upstream(ipv4, 8443, true, production_host); }

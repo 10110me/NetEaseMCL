@@ -14,3 +14,7 @@
 The inspected reference executable and its DLLs are not included or loaded by
 this implementation. Its local proxy behavior was used only as a compatibility
 reference; no embedded certificate, key, code or account data is redistributed.
+
+- ONNX Runtime Windows x64 CPU 1.32.0, MIT; exact runtime LICENSE and ThirdPartyNotices.txt are in dist/ocr. C API v1.22/API22 header is vendored under third_party/onnxruntime, ABI backward compatibility tested with this runtime.
+- User-provided 4399ocr ONNX model and charset copied from D:/我的python项目/4399Cookies/4399ocr. No model license file was supplied; this local package preserves the user's assets.
+- OCR preprocessing compatibility checked against published ddddocr 1.4.11 source; custom Lanczos/CTC implementation and native ONNX C API integration are in src/captcha_ocr.cpp. No Python code or runtime is used by the application.
