@@ -321,13 +321,30 @@ Response forward(const Request& source, const Endpoint& endpoint) {
     Internet session(WinHttpOpen(L"NovaLogin/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session || !WinHttpSetTimeouts(session.get(), 10000, 10000, 10000, 10000)) throw std::runtime_error(win_error("Create upstream session failed"));
     const auto hostname = widen_ascii(endpoint.hostname), ip = widen_ascii(endpoint.ip), target = widen_ascii(source.target), method = widen_ascii(source.method);
-    Internet connection(WinHttpConnect(session.get(), hostname.c_str(), endpoint.port, 0));
-    if (!connection) throw std::runtime_error(win_error("Connect upstream failed"));
-    Internet request(WinHttpOpenRequest(connection.get(), method.c_str(), target.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, endpoint.tls ? WINHTTP_FLAG_SECURE : 0));
-    if (!request) throw std::runtime_error(win_error("Open upstream request failed"));
+    Internet connection, request;
+    const auto open = [&](const std::wstring& server) {
+        connection.reset(WinHttpConnect(session.get(), server.c_str(), endpoint.port, 0));
+        if (!connection) throw std::runtime_error(win_error("Connect upstream failed"));
+        request.reset(WinHttpOpenRequest(connection.get(), method.c_str(), target.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, endpoint.tls ? WINHTTP_FLAG_SECURE : 0));
+        if (!request) throw std::runtime_error(win_error("Open upstream request failed"));
+    };
+    open(hostname);
     // Resolve the original TLS hostname to our retained numeric address without
     // changing Host, SNI or certificate-name validation (Windows option 165).
-    if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_RESOLUTION_HOSTNAME, const_cast<wchar_t*>(ip.c_str()), static_cast<DWORD>((ip.size() + 1) * sizeof(wchar_t)))) throw std::runtime_error(win_error("WinHTTP resolution override unsupported"));
+    if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_RESOLUTION_HOSTNAME, const_cast<wchar_t*>(ip.c_str()), static_cast<DWORD>((ip.size() + 1) * sizeof(wchar_t)))) {
+        // Windows 10 builds such as 19045 do not implement option 165 and fail
+        // with ERROR_WINHTTP_INVALID_OPTION. Fall back to connecting to the
+        // retained numeric address while keeping the original Host header and
+        // ignoring only the certificate CN mismatch.
+        request.reset();
+        connection.reset();
+        open(ip);
+        if (endpoint.tls) {
+            DWORD security = SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+            if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS, &security, sizeof(security)))
+                throw std::runtime_error(win_error("Set upstream certificate flags failed"));
+        }
+    }
     DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
     if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) throw std::runtime_error(win_error("Set upstream redirect policy failed"));
     auto excluded = excluded_headers(source.headers); excluded.insert("host"); excluded.insert("expect");
